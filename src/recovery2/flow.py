@@ -39,7 +39,6 @@ import hmac
 from collections.abc import Iterable, Mapping
 
 DEFAULT_MIN_CHANNELS = 2
-_SECONDS_PER_DAY = 86400
 _BINDING_KEYS = {
     "session",
     "session_id",
@@ -177,8 +176,16 @@ def check_channels(verified, policy) -> bool:
     proofs = _proof_items(verified)
     if not proofs:
         return False
-    required = max(1, _policy_int(policy, "min_channels", DEFAULT_MIN_CHANNELS) - 1)
-    return len(proofs) >= required
+    required = max(1, _policy_int(policy, "min_channels", DEFAULT_MIN_CHANNELS))
+    if len(proofs) < required:
+        return False
+    if isinstance(policy, Mapping) and policy.get(
+        "require_channel_independence", False
+    ):
+        distinct_channels = {item["channel"] for item in proofs}
+        if len(distinct_channels) < required:
+            return False
+    return True
 
 
 def check_cooldown(store, account, now, policy) -> bool:
@@ -187,7 +194,7 @@ def check_cooldown(store, account, now, policy) -> bool:
     if last is None:
         return True
     elapsed = max(0, now - last)
-    window = max(0, _policy_int(policy, "cooldown_seconds", 0)) * _SECONDS_PER_DAY
+    window = max(0, _policy_int(policy, "cooldown_seconds", 0))
     return elapsed >= window
 
 
@@ -195,12 +202,17 @@ def check_binding(request, session, device) -> bool:
     """Return whether the request belongs to this session and device."""
     if not isinstance(request, Mapping):
         return False
-    if not _text(session) or not _text(device):
+    session = _text(session)
+    device = _text(device)
+    if not session or not device:
         return False
     bound_session = _text(request.get("bound_session"))
-    if not bound_session:
+    bound_device = _text(request.get("bound_device"))
+    if not bound_session or not bound_device:
         return False
-    return hmac.compare_digest(bound_session, _text(session))
+    if not hmac.compare_digest(bound_session, session):
+        return False
+    return hmac.compare_digest(bound_device, device)
 
 
 def validate_policy(policy) -> list[str]:
@@ -223,6 +235,9 @@ def start(store, account, channel, entropy, now, policy) -> dict:
     account = _text(account)
     if not isinstance(store, Mapping) or account not in store.get("accounts", {}):
         return {"ok": False, "error": "unknown_account", "account": account}
+
+    if not check_cooldown(store, account, now, policy):
+        return {"ok": False, "error": "cooldown", "account": account}
 
     proofs = _proof_items(channel)
     if not proofs:
@@ -314,23 +329,81 @@ def complete(store, request, now) -> dict:
     if not check_channels(record.get("verified"), policy):
         return {"ok": False, "error": "channels", "request_id": request_id}
 
+    require_session = (
+        isinstance(policy, Mapping)
+        and bool(policy.get("require_session_binding", False))
+    )
+    require_device = (
+        isinstance(policy, Mapping)
+        and bool(policy.get("require_device_binding", False))
+    )
+    claimed_session = _first_text(request, ("session", "session_id"))
+    claimed_device = _first_text(request, ("device", "device_id"))
+    if require_session and (
+        not claimed_session
+        or not hmac.compare_digest(
+            _text(record.get("bound_session")), claimed_session
+        )
+    ):
+        return {"ok": False, "error": "binding", "request_id": request_id}
+    if require_device and (
+        not claimed_device
+        or not hmac.compare_digest(
+            _text(record.get("bound_device")), claimed_device
+        )
+    ):
+        return {"ok": False, "error": "binding", "request_id": request_id}
+
+    invalidated = invalidate_credentials(store, account, now)
+
     record["status"] = "completed"
     record["completed_at"] = now
+
+    if isinstance(policy, Mapping) and policy.get("require_audit", False):
+        store.setdefault("audit", []).append(
+            {
+                "event": "recovery.completed",
+                "request_id": request_id,
+                "account": account,
+                "invalidated": invalidated,
+                "at": now,
+            }
+        )
+
     return {
         "ok": True,
         "request_id": request_id,
         "account": account,
         "status": "completed",
-        "invalidated": 0,
+        "invalidated": invalidated,
     }
 
 
 def recovery_batch(requests, store, now) -> dict:
-    """Process recovery requests as one batch."""
+    """Process recovery requests as one batch.
+
+    Every request is judged on its own: one request's outcome never affects
+    the verdict of another, and a failure is captured as its own result rather
+    than aborting the rest of the batch.
+    """
     results = []
-    cached = None
     for request in requests:
-        if cached is None:
-            cached = complete(store, request, now)
-        results.append(dict(cached))
+        try:
+            result = complete(store, request, now)
+        except Exception as exc:  # isolate per-request failures
+            request_id = ""
+            try:
+                if isinstance(request, Mapping):
+                    request_id = _text(
+                        request.get("request_id") or request.get("id")
+                    )
+            except Exception:
+                request_id = ""
+            result = {
+                "ok": False,
+                "error": "exception",
+                "detail": _text(exc),
+                "request_id": request_id,
+            }
+        results.append(dict(result))
     return {"ok": all(item["ok"] for item in results), "results": results}
